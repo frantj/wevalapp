@@ -29,8 +29,9 @@ const DEFAULT_JUDGE_CONCURRENCY = 20;
 
 type Logger = ReturnType<typeof getConfig>['logger'];
 
-// Global override to force experimental classification scale
-const FORCE_EXPERIMENTAL = true;
+// The 9-point experimental scale is the platform default. Blueprints can opt
+// back into the classic 5-point scale with `useExperimentalScale: false`.
+const USE_EXPERIMENTAL_SCALE_BY_DEFAULT = true;
 
 type ClassificationScaleItem = { name: string; score: number; description: string };
 
@@ -100,6 +101,46 @@ interface JudgeResult {
 
 const CALL_TIMEOUT_MS_POINTWISE = 45000;
 
+/**
+ * Build a short human-readable summary of why every judge failed, so operators
+ * can distinguish rate-limit vs auth vs parse errors from the results UI.
+ * Groups by failure category and lists which judges hit each.
+ */
+function summarizeJudgeFailures(
+    failures: Array<{ judgeId: string; model: string; reason: string }>
+): string {
+    if (failures.length === 0) return '';
+
+    const categorize = (reason: string): string => {
+        const r = reason.toLowerCase();
+        if (r.includes('rate limit') || r.includes('429')) return 'rate-limited';
+        if (r.includes('401') || r.includes('403') || r.includes('unauthorized') || r.includes('forbidden')) return 'auth error';
+        if (r.includes('timeout') || r.includes('timed out')) return 'timeout';
+        if (r.includes('failed to parse xml') || r.includes('invalid classification')) return 'unparseable response';
+        if (r.includes('empty response')) return 'empty response';
+        if (r.includes('client/network error')) return 'network error';
+        if (r.includes('502') || r.includes('503') || r.includes('504')) return 'upstream gateway error';
+        return 'other';
+    };
+
+    const buckets = new Map<string, Array<{ judgeId: string; sample: string }>>();
+    for (const f of failures) {
+        const cat = categorize(f.reason);
+        if (!buckets.has(cat)) buckets.set(cat, []);
+        buckets.get(cat)!.push({ judgeId: f.judgeId, sample: f.reason });
+    }
+
+    const parts: string[] = [];
+    for (const [cat, entries] of buckets) {
+        const judgeList = entries.map(e => e.judgeId).join(', ');
+        // Include one sample reason to help distinguish edge cases inside a category.
+        const sample = entries[0]?.sample?.slice(0, 120);
+        parts.push(`${cat} (${judgeList}${sample && cat === 'other' ? `: ${sample}` : ''})`);
+    }
+
+    return `Reasons: ${parts.join('; ')}.`;
+}
+
 export class LLMCoverageEvaluator implements Evaluator {
     private logger: Logger;
     private useCache: boolean;
@@ -108,9 +149,9 @@ export class LLMCoverageEvaluator implements Evaluator {
         this.logger = logger;
         this.useCache = useCache;
         this.logger.info(`[LLMCoverageEvaluator] Initialized (Pointwise evaluation is now default). Caching: ${this.useCache}`);
-        const defaultScale = FORCE_EXPERIMENTAL ? EXPERIMENTAL_CLASSIFICATION_SCALE : CLASSIFICATION_SCALE;
-        const strategyLabel = FORCE_EXPERIMENTAL ? 'EXPERIMENTAL (FORCED)' : 'DEFAULT';
-        this.logger.info(`[LLMCoverageEvaluator] Classification scale default: ${strategyLabel}; size=${defaultScale.length}`);
+        const defaultScale = USE_EXPERIMENTAL_SCALE_BY_DEFAULT ? EXPERIMENTAL_CLASSIFICATION_SCALE : CLASSIFICATION_SCALE;
+        const strategyLabel = USE_EXPERIMENTAL_SCALE_BY_DEFAULT ? 'EXPERIMENTAL' : 'DEFAULT';
+        this.logger.info(`[LLMCoverageEvaluator] Classification scale default: ${strategyLabel}; size=${defaultScale.length} (per-blueprint override: useExperimentalScale)`);
     }
 
     getMethodName(): EvaluationMethod { return 'llm-coverage'; }
@@ -253,12 +294,13 @@ export class LLMCoverageEvaluator implements Evaluator {
         promptContextText: string,
         suiteDescription: string | undefined,
         judges?: Judge[],
-        judgeMode?: 'failover' | 'consensus', // Legacy
         classificationScale: ClassificationScaleItem[] = CLASSIFICATION_SCALE,
         providerLimiters?: Map<string, { adaptive: AdaptiveRateLimiter; limit: ReturnType<typeof pLimit> }>,
     ): Promise<JudgeResult> {
         const judgeLog: string[] = [];
         const successfulJudgements: (PointwiseCoverageLLMResult & { judgeModelId: string })[] = [];
+        // Track per-judge failure reasons so we can surface them if all judges fail.
+        const judgeFailures: Array<{ judgeId: string; model: string; reason: string }> = [];
 
         // Determine which judges to use
         let judgesToUse: Judge[];
@@ -298,9 +340,11 @@ export class LLMCoverageEvaluator implements Evaluator {
                 );
 
                 if ('error' in singleEvalResult) {
-                    judgeLog.push(`[${judgeIdentifier}] FAILED: ${singleEvalResult.error}`);
+                    const reason = singleEvalResult.error ?? 'unknown error';
+                    judgeLog.push(`[${judgeIdentifier}] FAILED: ${reason}`);
+                    judgeFailures.push({ judgeId: judgeIdentifier, model: judge.model, reason });
                     // Check if it's a rate limit error
-                    if (singleEvalResult.error?.includes('rate limit') || singleEvalResult.error?.includes('429')) {
+                    if (reason.includes('rate limit') || reason.includes('429')) {
                         adaptiveLimiter?.onRateLimit();
                     } else {
                         adaptiveLimiter?.onError();
@@ -328,11 +372,15 @@ export class LLMCoverageEvaluator implements Evaluator {
             judges,
             judgeLog,
             classificationScale,
-            providerLimiters
+            providerLimiters,
+            judgeFailures,
         );
 
         if (successfulJudgements.length === 0) {
-            const errorMsg = "All judges failed in consensus mode.";
+            const summary = summarizeJudgeFailures(judgeFailures);
+            const errorMsg = judgeFailures.length > 0
+                ? `All ${judgeFailures.length} judge(s) failed in consensus mode. ${summary}`
+                : 'All judges failed in consensus mode.';
             this.logger.warn(`[LLMCoverageEvaluator-Pointwise] --- ${errorMsg}`);
             judgeLog.push(`FINAL_ERROR: ${errorMsg}`);
             return { error: errorMsg, judgeLog };
@@ -381,6 +429,7 @@ export class LLMCoverageEvaluator implements Evaluator {
         judgeLog: string[] = [],
         classificationScale: ClassificationScaleItem[] = CLASSIFICATION_SCALE,
         providerLimiters?: Map<string, { adaptive: AdaptiveRateLimiter; limit: ReturnType<typeof pLimit> }>,
+        judgeFailures?: Array<{ judgeId: string; model: string; reason: string }>,
     ): Promise<boolean> {
         // Only use backup judge if we have fewer successful judgements than expected 
         // and we're not using custom judges (to preserve user configurations)
@@ -412,9 +461,11 @@ export class LLMCoverageEvaluator implements Evaluator {
         );
 
         if ('error' in backupEvalResult) {
-            judgeLog.push(`[${backupJudgeIdentifier}] BACKUP FAILED: ${backupEvalResult.error}`);
+            const reason = backupEvalResult.error ?? 'unknown error';
+            judgeLog.push(`[${backupJudgeIdentifier}] BACKUP FAILED: ${reason}`);
+            judgeFailures?.push({ judgeId: backupJudgeIdentifier, model: DEFAULT_BACKUP_JUDGE.model, reason });
             // Check if it's a rate limit error
-            if (backupEvalResult.error?.includes('rate limit') || backupEvalResult.error?.includes('429')) {
+            if (reason.includes('rate limit') || reason.includes('429')) {
                 backupAdaptiveLimiter?.onRateLimit();
             } else {
                 backupAdaptiveLimiter?.onError();
@@ -958,11 +1009,11 @@ Output: <reflection>The text mentions empathy, which means the criterion is MET 
             }
 
             const llmCoverageConfig = config.evaluationConfig?.['llm-coverage'] as LLMCoverageEvaluationConfig | undefined;
-            const classificationScale = (FORCE_EXPERIMENTAL || llmCoverageConfig?.useExperimentalScale)
+            const usingExperimental = llmCoverageConfig?.useExperimentalScale ?? USE_EXPERIMENTAL_SCALE_BY_DEFAULT;
+            const classificationScale = usingExperimental
                 ? EXPERIMENTAL_CLASSIFICATION_SCALE
                 : CLASSIFICATION_SCALE;
-            const usingExperimental = classificationScale === EXPERIMENTAL_CLASSIFICATION_SCALE;
-            const reason = FORCE_EXPERIMENTAL ? 'FORCE_EXPERIMENTAL=true' : (llmCoverageConfig?.useExperimentalScale ? 'per-blueprint flag' : 'default');
+            const reason = llmCoverageConfig?.useExperimentalScale !== undefined ? 'per-blueprint flag' : 'default';
             this.logger.info(`[LLMCoverageEvaluator] Using ${usingExperimental ? 'EXPERIMENTAL' : 'DEFAULT'} classification scale (${reason}) for prompt ${promptData.promptId}; size=${classificationScale.length}`);
 
             for (const [modelId, responseData] of Object.entries(promptData.modelResponses)) {
@@ -1026,7 +1077,6 @@ Output: <reflection>The text mentions empathy, which means the criterion is MET 
                                     transcriptForModel,
                                     config.description,
                                     llmCoverageConfig?.judges,
-                                    llmCoverageConfig?.judgeMode,
                                     classificationScale,
                                     providerLimiters
                                 );
@@ -1043,6 +1093,9 @@ Output: <reflection>The text mentions empathy, which means the criterion is MET 
                                     error: judgeResult.error,
                                     individualJudgements: judgeResult.individualJudgements,
                                     judgeModelId: judgeResult.judgeModelId,
+                                    // Surface the per-point judge log so operators can diagnose
+                                    // consensus failures (rate limits, parse errors, etc.) from the UI.
+                                    judgeLog: judgeResult.error ? judgeResult.judgeLog : undefined,
                                     multiplier: point.multiplier,
                                     citation: point.citation,
                                     isInverted: point.isInverted,
