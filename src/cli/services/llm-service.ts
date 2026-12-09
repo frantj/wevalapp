@@ -170,6 +170,9 @@ export async function getModelResponse(params: GetModelResponseParams): Promise<
             // Tag network/transient errors as retryable
             const msg = (response.error || '').toLowerCase();
             error.isNetworkError = msg.includes('network') || msg.includes('unexpected end of json') || msg.includes('timed out');
+            // Empty completions and upstream 429s relayed as provider errors are usually transient
+            // (e.g. a stream cut off mid-answer): retry them like network errors.
+            error.isTransientEmpty = !response.error || msg.includes('temporarily rate-limited') || msg.includes('"code":429');
             throw error;
         }
         return response.responseText;
@@ -187,8 +190,8 @@ export async function getModelResponse(params: GetModelResponseParams): Promise<
                     return true;
                 }
 
-                // Retry network/connection errors
-                if (error.isNetworkError ||
+                // Retry network/connection errors and transient empty responses
+                if (error.isNetworkError || error.isTransientEmpty ||
                     error.code === 'ECONNRESET' ||
                     error.code === 'ETIMEDOUT' ||
                     error.code === 'ENOTFOUND' ||

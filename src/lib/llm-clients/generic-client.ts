@@ -12,7 +12,23 @@ class GenericHttpClient {
             'Content-Type': 'application/json',
             ...this.config.headers,
         };
+        // OpenRouter-compatible custom models (e.g. a system pinned to one provider via
+        // `parameters.provider`) can omit the Authorization header: the key is read from
+        // OPENROUTER_API_KEY so it never has to live in a blueprint.
+        const hasAuth = Object.keys(headers).some(k => k.toLowerCase() === 'authorization');
+        if (this.config.inherit === 'openrouter' && !hasAuth && process.env.OPENROUTER_API_KEY) {
+            headers['Authorization'] = `Bearer ${process.env.OPENROUTER_API_KEY}`;
+        }
         return headers;
+    }
+
+    /** Headers safe to log: credentials are redacted. */
+    private getLoggableHeaders() {
+        const out: Record<string, string> = {};
+        for (const [k, v] of Object.entries(this.getHeaders())) {
+            out[k] = /authorization|api[-_]?key|token|secret/i.test(k) ? '[redacted]' : v;
+        }
+        return out;
     }
 
     private buildRequestBody(options: LLMApiCallOptions, streaming = false): any {
@@ -372,7 +388,7 @@ class GenericHttpClient {
         console.log(`[GenericHttpClient] Making request to custom model ${this.config.id}`);
         console.log(`[GenericHttpClient] URL: ${this.config.url}`);
         console.log(`[GenericHttpClient] Request body:`, JSON.stringify(body, null, 2));
-        console.log(`[GenericHttpClient] Headers:`, JSON.stringify(this.getHeaders(), null, 2));
+        console.log(`[GenericHttpClient] Headers:`, JSON.stringify(this.getLoggableHeaders(), null, 2));
 
         try {
             const controller = new AbortController();
@@ -399,6 +415,23 @@ class GenericHttpClient {
             const reasoningContent = this.extractReasoningContent(jsonResponse);
 
             const result: LLMApiCallResult = { responseText };
+            if (this.config.inherit === 'openrouter' && jsonResponse?.provider) {
+                result.servedBy = jsonResponse.provider;
+            }
+            if (this.config.inherit === 'openrouter' && process.env.OPENROUTER_CALL_LOG) {
+                try {
+                    require('fs').appendFileSync(process.env.OPENROUTER_CALL_LOG, JSON.stringify({
+                        t: new Date().toISOString(),
+                        model: this.config.modelName,
+                        customModelId: this.config.id,
+                        requestedProvider: body?.provider ?? null,
+                        servedBy: jsonResponse?.provider ?? null,
+                        usage: jsonResponse?.usage,
+                        finish: jsonResponse?.choices?.[0]?.finish_reason,
+                        empty: !responseText,
+                    }) + '\n');
+                } catch {}
+            }
             if (reasoningContent) {
                 // Add reasoning content as additional data
                 (result as any).reasoningContent = reasoningContent;

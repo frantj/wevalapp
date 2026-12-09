@@ -574,3 +574,48 @@ describe('GenericHttpClient', () => {
 
 
 });
+describe('GenericHttpClient OpenRouter key from env (system pinning)', () => {
+    const originalKey = process.env.OPENROUTER_API_KEY;
+    afterEach(() => { process.env.OPENROUTER_API_KEY = originalKey; });
+
+    const base: CustomModelDefinition = {
+        id: 'pinned:x',
+        url: 'https://openrouter.ai/api/v1/chat/completions',
+        modelName: 'vendor/model',
+        inherit: 'openrouter',
+        parameters: { provider: { order: ['vendor'], allow_fallbacks: false }, temperature: null },
+    };
+
+    it('adds Authorization from OPENROUTER_API_KEY when no header is given', () => {
+        process.env.OPENROUTER_API_KEY = 'sk-test';
+        const c = new TestableGenericHttpClient(base);
+        expect(c.testGetHeaders()['Authorization']).toBe('Bearer sk-test');
+    });
+
+    it('keeps an explicit Authorization header', () => {
+        process.env.OPENROUTER_API_KEY = 'sk-test';
+        const c = new TestableGenericHttpClient({ ...base, headers: { authorization: 'Bearer other' } });
+        const h = c.testGetHeaders();
+        expect(h['authorization']).toBe('Bearer other');
+        expect(h['Authorization']).toBeUndefined();
+    });
+
+    it('does not add a key for non-openrouter inherits', () => {
+        process.env.OPENROUTER_API_KEY = 'sk-test';
+        const c = new TestableGenericHttpClient({ ...base, inherit: 'openai' });
+        expect(c.testGetHeaders()['Authorization']).toBeUndefined();
+    });
+
+    it('redacts credentials in loggable headers', () => {
+        process.env.OPENROUTER_API_KEY = 'sk-test';
+        const c = new TestableGenericHttpClient(base);
+        expect((c as any).getLoggableHeaders()['Authorization']).toBe('[redacted]');
+    });
+
+    it('passes provider through and drops temperature set to null', () => {
+        const c = new TestableGenericHttpClient(base);
+        const body = c.testBuildRequestBody({ modelId: 'pinned:x', messages: [{ role: 'user', content: 'hi' }], temperature: 0 });
+        expect(body.provider).toEqual({ order: ['vendor'], allow_fallbacks: false });
+        expect(body.temperature).toBeUndefined();
+    });
+});
